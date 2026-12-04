@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+httpx
+google-genai
+edge-tts
+imageio-ffmpeg
+python-multipart

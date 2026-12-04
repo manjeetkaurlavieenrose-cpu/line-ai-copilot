@@ -19,10 +19,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
 
 # Auto-detect Vertex AI Express key (starts with AQ.) vs AI Studio key (AIza)
-if GEMINI_API_KEY.startswith("AQ."):
-    client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
-else:
-    client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 LOG_FILE = Path("delivery_logs.json")
 MANAGER_FILE = Path("manager_id.txt")

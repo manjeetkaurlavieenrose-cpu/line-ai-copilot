@@ -1,4 +1,4 @@
-import os, json, uuid, subprocess, datetime
+import os, json, uuid, subprocess, datetime, traceback
 from pathlib import Path
 from fastapi import FastAPI, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -11,19 +11,22 @@ from google.genai import types
 
 app = FastAPI()
 
-# Folders for audio files and receipt photos
 Path("static/audio").mkdir(parents=True, exist_ok=True)
 Path("static/uploads").mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
-client = genai.Client(api_key=GEMINI_API_KEY)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+
+# Auto-detect Vertex AI Express key (starts with AQ.) vs AI Studio key (AIza)
+if GEMINI_API_KEY.startswith("AQ."):
+    client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
+else:
+    client = genai.Client(api_key=GEMINI_API_KEY)
 
 LOG_FILE = Path("delivery_logs.json")
 MANAGER_FILE = Path("manager_id.txt")
 
-# Sample Today's Dispatch List (Edit this to match your 3-5 test slips!)
 DISPATCH_LIST = [
     {"store": "竹北農會", "item": "平飼精典特色蛋", "expected_qty": 20},
     {"store": "楓康超市", "item": "平飼精典特色蛋", "expected_qty": 30},
@@ -82,7 +85,6 @@ async def make_indonesian_audio(text: str):
         [ffmpeg_exe, "-y", "-i", mp3_path, "-c:a", "aac", "-b:a", "64k", m4a_path],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
     )
-    # Approximate duration in ms (safe for LINE audio player)
     duration_ms = max(3000, len(text) * 75)
     return f"/static/audio/{file_id}.m4a", duration_ms
 
@@ -112,14 +114,12 @@ async def line_webhook(request: Request):
         msg = event.get("message", {})
         source = event.get("source", {})
 
-        # Type "管理員" or "boss" in LINE to bind the manager alert chat
         if msg.get("type") == "text" and msg.get("text", "").strip().lower() in ["管理員", "boss", "admin"]:
             target_id = source.get("groupId") or source.get("userId")
             MANAGER_FILE.write_text(target_id, encoding="utf-8")
             await line_reply(reply_token, [{"type": "text", "text": "✅ 已綁定此聊天室為管理端！發現簽單短少時將立即發送紅燈警報。"}])
             continue
 
-        # Handle delivery slip photo
         if msg.get("type") == "image":
             msg_id = msg["id"]
             async with httpx.AsyncClient() as http:
@@ -134,17 +134,14 @@ async def line_webhook(request: Request):
             result = await analyze_slip_with_gemini(img_bytes)
             audio_rel, duration_ms = await make_indonesian_audio(result["indonesian_reply"])
 
-            # 1. Reply to driver in LINE (Indonesian text + Indonesian voice)
             await line_reply(reply_token, [
                 {"type": "text", "text": f"🇮🇩 {result['indonesian_reply']}"},
                 {"type": "audio", "originalContentUrl": f"{base_url}{audio_rel}", "duration": duration_ms},
             ])
 
-            # 2. Push Chinese red-light alert to manager if shortage
             if result["status"] == "SHORTAGE" and MANAGER_FILE.exists():
                 await line_push(MANAGER_FILE.read_text(encoding="utf-8").strip(), result["chinese_alert"])
 
-            # 3. Log to live dashboard
             save_log({
                 "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "photo": f"/static/uploads/{img_name}",
@@ -155,18 +152,28 @@ async def line_webhook(request: Request):
 
 @app.post("/api/test")
 async def web_test_upload(file: UploadFile = File(...)):
-    img_bytes = await file.read()
-    img_name = f"{uuid.uuid4().hex[:8]}.jpg"
-    Path(f"static/uploads/{img_name}").write_bytes(img_bytes)
+    try:
+        img_bytes = await file.read()
+        img_name = f"{uuid.uuid4().hex[:8]}.jpg"
+        Path(f"static/uploads/{img_name}").write_bytes(img_bytes)
 
-    result = await analyze_slip_with_gemini(img_bytes, file.content_type or "image/jpeg")
-    audio_rel, _ = await make_indonesian_audio(result["indonesian_reply"])
-    save_log({
-        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "photo": f"/static/uploads/{img_name}",
-        **result,
-    })
-    return JSONResponse({**result, "audio_url": audio_rel})
+        result = await analyze_slip_with_gemini(img_bytes, file.content_type or "image/jpeg")
+        audio_url = ""
+        audio_error = ""
+        try:
+            audio_url, _ = await make_indonesian_audio(result["indonesian_reply"])
+        except Exception as ae:
+            audio_error = str(ae)
+
+        save_log({
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "photo": f"/static/uploads/{img_name}",
+            **result,
+        })
+        return JSONResponse({**result, "audio_url": audio_url, "audio_error": audio_error})
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 @app.get("/test", response_class=HTMLResponse)
 async def test_page():
@@ -190,12 +197,24 @@ async def test_page():
       const f=document.getElementById('slip').files[0]; if(!f)return alert('請先選擇簽單照片');
       document.getElementById('out').innerHTML='<p>⏳ AI 辨識與生成印尼語語音中...</p>';
       const fd=new FormData(); fd.append('file',f);
-      const r=await fetch('/api/test',{method:'POST',body:fd}); const d=await r.json();
-      const cls=d.status==='SHORTAGE'?'alert':'ok';
-      document.getElementById('out').innerHTML=`
-        <div class="${cls}">管理端通知：${d.chinese_alert}</div>
-        <p><b>🇮🇩 司機端印尼文：</b><br>${d.indonesian_reply}</p>
-        <audio controls autoplay src="${d.audio_url}" style="width:100%"></audio>`;
+      try {
+        const r=await fetch('/api/test',{method:'POST',body:fd});
+        const d=await r.json();
+        if(!r.ok || d.error){
+          document.getElementById('out').innerHTML=`<div class="alert">❌ Error: ${d.error || r.statusText}</div>`;
+          return;
+        }
+        const cls=d.status==='SHORTAGE'?'alert':'ok';
+        const audioHtml=d.audio_url
+          ? `<audio controls autoplay src="${d.audio_url}" style="width:100%"></audio>`
+          : `<div class="alert">⚠️ 語音生成失敗：${d.audio_error}</div>`;
+        document.getElementById('out').innerHTML=`
+          <div class="${cls}">管理端通知：${d.chinese_alert}</div>
+          <p><b>🇮🇩 司機端印尼文：</b><br>${d.indonesian_reply}</p>
+          ${audioHtml}`;
+      } catch(err) {
+        document.getElementById('out').innerHTML=`<div class="alert">❌ Network/JS Error: ${err.message}</div>`;
+      }
     }</script></body></html>
     """
 

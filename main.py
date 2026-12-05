@@ -1,247 +1,356 @@
-import os, json, uuid, subprocess, datetime, traceback
+import os
+import json
+import uuid
+import hmac
+import base64
+import hashlib
+import subprocess
+from datetime import datetime
 from pathlib import Path
-from fastapi import FastAPI, Request, UploadFile, File
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+
 import httpx
 import edge_tts
 import imageio_ffmpeg
+from fastapi import FastAPI, Request, UploadFile, File, HTTPException
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from google import genai
 from google.genai import types
 
-app = FastAPI()
+app = FastAPI(title="Cross-Language Friendly Workplace AI Copilot")
 
-Path("static/audio").mkdir(parents=True, exist_ok=True)
-Path("static/uploads").mkdir(parents=True, exist_ok=True)
-app.mount("/static", StaticFiles(directory="static"), name="static")
+# --- Environment Variables ---
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
+LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://line-ai-copilot-us.onrender.com").rstrip("/")
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-
-# Auto-detect Vertex AI Express key (starts with AQ.) vs AI Studio key (AIza)
 client = genai.Client(api_key=GEMINI_API_KEY)
+MODEL_NAME = "gemini-2.5-flash"
 
-LOG_FILE = Path("delivery_logs.json")
-MANAGER_FILE = Path("manager_id.txt")
+# --- Storage for Audio & Live Dashboard Logs ---
+AUDIO_DIR = Path("/tmp/copilot_audio")
+AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+DASHBOARD_LOGS = []
 
-DISPATCH_LIST = [
-    {"store": "竹北農會", "item": "平飼精典特色蛋", "expected_qty": 20},
-    {"store": "楓康超市", "item": "平飼精典特色蛋", "expected_qty": 30},
-    {"store": "億客來超市", "item": "古早味茶葉蛋", "expected_qty": 15},
-]
 
-def load_logs():
-    return json.loads(LOG_FILE.read_text(encoding="utf-8")) if LOG_FILE.exists() else []
+# --- Helpers ---
+def verify_line_signature(body: bytes, signature: str) -> bool:
+    if not LINE_CHANNEL_SECRET:
+        return True
+    mac = hmac.new(LINE_CHANNEL_SECRET.encode("utf-8"), body, hashlib.sha256).digest()
+    expected = base64.b64encode(mac).decode("utf-8")
+    return hmac.compare_digest(expected, signature or "")
 
-def save_log(entry):
-    logs = load_logs()
-    logs.insert(0, entry)
-    LOG_FILE.write_text(json.dumps(logs, ensure_ascii=False, indent=2), encoding="utf-8")
 
-async def analyze_slip_with_gemini(image_bytes: bytes, mime_type: str = "image/jpeg"):
-    prompt = f"""
-    You are a cross-lingual logistics AI copilot in Taiwan.
-    Compare this Chinese delivery slip photo against today's dispatch list:
-    {json.dumps(DISPATCH_LIST, ensure_ascii=False)}
+async def line_reply(reply_token: str, messages: list):
+    """Send up to 5 messages using LINE's free Reply API (0 monthly push quota)."""
+    url = "https://api.line.me/v2/bot/message/reply"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}",
+    }
+    payload = {"replyToken": reply_token, "messages": messages[:5]}
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        resp = await http.post(url, headers=headers, json=payload)
+        if resp.status_code != 200:
+            print(f"LINE reply error {resp.status_code}: {resp.text}")
 
-    Extract the store name, item name, and actual received quantity from the photo.
-    If the store matches the dispatch list, compare actual_qty vs expected_qty.
-    If the slip shows fewer items than expected (or any damage/return), set status to "SHORTAGE". Otherwise "OK".
 
-    Return ONLY valid JSON with these exact keys:
-    {{
-      "store_name": "string (Chinese)",
-      "item_name": "string (Chinese)",
-      "expected_qty": integer,
-      "actual_qty": integer,
-      "status": "OK" or "SHORTAGE",
-      "indonesian_reply": "Clear, friendly spoken Indonesian instruction for the driver (tell them if it matches and is safe to sign, OR warn them about the exact shortage and tell them NOT to sign yet and contact the boss)",
-      "chinese_alert": "Concise Traditional Chinese summary for the boss (start with 🚨 異常警報 if SHORTAGE, or ✅ 驗收完成 if OK)"
-    }}
-    """
-    resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+async def download_line_content(message_id: str) -> bytes:
+    url = f"https://api-data.line.me/v2/bot/message/{message_id}/content"
+    headers = {"Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}"}
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        resp = await http.get(url, headers=headers)
+        resp.raise_for_status()
+        return resp.content
+
+
+def convert_m4a_to_mp3(m4a_bytes: bytes) -> bytes:
+    """Convert LINE's m4a (AAC) voice message to mp3 so Gemini reads it reliably."""
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    uid = uuid.uuid4().hex
+    in_path = AUDIO_DIR / f"in_{uid}.m4a"
+    out_path = AUDIO_DIR / f"in_{uid}.mp3"
+    in_path.write_bytes(m4a_bytes)
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-i", str(in_path), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "64k", str(out_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        return out_path.read_bytes()
+    finally:
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+
+
+async def generate_indonesian_audio(text: str) -> tuple[str, int]:
+    """Generate Indonesian TTS as .m4a (required by LINE) and return (public_url, duration_ms)."""
+    uid = uuid.uuid4().hex
+    mp3_path = AUDIO_DIR / f"{uid}.mp3"
+    m4a_path = AUDIO_DIR / f"{uid}.m4a"
+
+    communicate = edge_tts.Communicate(text, voice="id-ID-GadisNeural")
+    await communicate.save(str(mp3_path))
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run(
+        [ffmpeg, "-y", "-i", str(mp3_path), "-c:a", "aac", "-b:a", "64k", str(m4a_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    mp3_path.unlink(missing_ok=True)
+
+    # Estimate duration in ms (safe fallback for LINE AudioMessage)
+    duration_ms = max(2000, min(60000, len(text) * 85))
+    return f"{PUBLIC_BASE_URL}/audio/{uid}.m4a", duration_ms
+
+
+def clean_json_response(raw_text: str) -> dict:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        if text.endswith("```"):
+            text = text[:-3]
+    return json.loads(text.strip())
+
+
+# --- AI Processing Functions ---
+def analyze_receipt_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
+    prompt = """
+You are a Taiwan egg delivery AI receiving assistant helping an Indonesian delivery driver and a Taiwanese manager (Ms. Zhou / 周小姐).
+Analyze this delivery slip / receipt photo carefully.
+
+Return ONLY valid JSON with these exact keys:
+{
+  "status": "OK" or "ALERT",
+  "chinese_summary": "A concise Traditional Chinese summary for Ms. Zhou: store name (if visible), items and quantities, whether signed, and any anomaly/warning (start with ✅ 驗收摘要 if normal, or 🚨 異常提醒 if not a delivery slip, unreadable, unsigned, or quantity issue).",
+  "indonesian_text": "Clear, friendly Indonesian instruction for the driver. MUST start with 'Halo Pak/Bu,'. Summarize the items/quantities and tell them either to stock shelves and proceed, or stop and check with Ms. Zhou if there is an issue."
+}
+"""
+    response = client.models.generate_content(
+        model=MODEL_NAME,
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             prompt,
         ],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
-    return json.loads(resp.text)
+    try:
+        return clean_json_response(response.text)
+    except Exception:
+        return {
+            "status": "ALERT",
+            "chinese_summary": "🚨 無法完整辨識單據，請重新拍攝清晰的送貨單。",
+            "indonesian_text": "Halo Pak/Bu, foto surat jalan kurang jelas. Tolong foto ulang dengan lebih jelas ya.",
+        }
 
-async def make_indonesian_audio(text: str):
-    file_id = str(uuid.uuid4())[:8]
-    mp3_path = f"static/audio/{file_id}.mp3"
-    m4a_path = f"static/audio/{file_id}.m4a"
 
-    communicate = edge_tts.Communicate(text, voice="id-ID-GadisNeural")
-    await communicate.save(mp3_path)
+def translate_text_message(user_text: str) -> dict:
+    prompt = f"""
+You are a real-time bilingual translator in a Taiwan workplace LINE group between a Taiwanese manager (Traditional Chinese) and an Indonesian delivery driver (Indonesian).
 
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    subprocess.run(
-        [ffmpeg_exe, "-y", "-i", mp3_path, "-c:a", "aac", "-b:a", "64k", m4a_path],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+Detect the language of this message:
+\"\"\"{user_text}\"\"\"
+
+- If the message is in Indonesian: translate it naturally into Traditional Chinese for the manager.
+- If the message is in Chinese (or English): translate it naturally into polite Indonesian for the driver.
+
+Return ONLY valid JSON:
+{{
+  "source_lang": "id" or "zh",
+  "translated_text": "the translation"
+}}
+"""
+    response = client.models.generate_content(model=MODEL_NAME, contents=prompt)
+    return clean_json_response(response.text)
+
+
+def translate_voice_message(mp3_bytes: bytes) -> dict:
+    prompt = """
+You are a real-time bilingual voice translator in a Taiwan workplace LINE group between a Taiwanese manager (Traditional Chinese) and an Indonesian delivery driver (Indonesian).
+
+Listen to this voice message:
+1. Transcribe what was said.
+2. Detect if the speaker is speaking Indonesian ("id") or Chinese ("zh").
+3. If Indonesian -> translate into Traditional Chinese for the manager.
+4. If Chinese -> translate into polite, clear Indonesian for the driver.
+
+Return ONLY valid JSON:
+{
+  "source_lang": "id" or "zh",
+  "transcript": "original words",
+  "translated_text": "the translation"
+}
+"""
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=[
+            types.Part.from_bytes(data=mp3_bytes, mime_type="audio/mp3"),
+            prompt,
+        ],
     )
-    duration_ms = max(3000, len(text) * 75)
-    return f"/static/audio/{file_id}.m4a", duration_ms
+    return clean_json_response(response.text)
 
-async def line_reply(reply_token: str, messages: list):
-    async with httpx.AsyncClient() as http:
-        await http.post(
-            "https://api.line.me/v2/bot/message/reply",
-            headers={"Authorization": f"Bearer {LINE_TOKEN}", "Content-Type": "application/json"},
-            json={"replyToken": reply_token, "messages": messages},
-        )
 
-async def line_push(to_id: str, text: str):
-    async with httpx.AsyncClient() as http:
-        await http.post(
-            "https://api.line.me/v2/bot/message/push",
-            headers={"Authorization": f"Bearer {LINE_TOKEN}", "Content-Type": "application/json"},
-            json={"to": to_id, "messages": [{"type": "text", "text": text}]},
-        )
+# --- Routes ---
+@app.get("/")
+async def root():
+    return {"status": "ok", "service": "Cross-Language AI Copilot (US)"}
+
+
+@app.get("/audio/{filename}")
+async def serve_audio(filename: str):
+    file_path = AUDIO_DIR / filename
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Audio not found")
+    return FileResponse(file_path, media_type="audio/mp4")
+
 
 @app.post("/webhook")
 async def line_webhook(request: Request):
-    body = await request.json()
-    base_url = str(request.base_url).rstrip("/").replace("http://", "https://")
+    body = await request.body()
+    signature = request.headers.get("X-Line-Signature", "")
+    if not verify_line_signature(body, signature):
+        raise HTTPException(status_code=400, detail="Invalid signature")
 
-    for event in body.get("events", []):
-        reply_token = event.get("replyToken")
-        msg = event.get("message", {})
-        source = event.get("source", {})
-
-        if msg.get("type") == "text" and msg.get("text", "").strip().lower() in ["管理員", "boss", "admin"]:
-            target_id = source.get("groupId") or source.get("userId")
-            MANAGER_FILE.write_text(target_id, encoding="utf-8")
-            await line_reply(reply_token, [{"type": "text", "text": "✅ 已綁定此聊天室為管理端！發現簽單短少時將立即發送紅燈警報。"}])
+    data = json.loads(body.decode("utf-8"))
+    for event in data.get("events", []):
+        if event.get("type") != "message":
             continue
 
-        if msg.get("type") == "image":
-            msg_id = msg["id"]
-            async with httpx.AsyncClient() as http:
-                img_res = await http.get(
-                    f"https://api-data.line.me/v2/bot/message/{msg_id}/content",
-                    headers={"Authorization": f"Bearer {LINE_TOKEN}"},
-                )
-            img_bytes = img_res.content
-            img_name = f"{uuid.uuid4().hex[:8]}.jpg"
-            Path(f"static/uploads/{img_name}").write_bytes(img_bytes)
+        reply_token = event.get("replyToken")
+        msg = event.get("message", {})
+        msg_type = msg.get("type")
+        msg_id = msg.get("id")
 
-            result = await analyze_slip_with_gemini(img_bytes)
-            audio_rel, duration_ms = await make_indonesian_audio(result["indonesian_reply"])
-
-            await line_reply(reply_token, [
-                {"type": "text", "text": f"🇮🇩 {result['indonesian_reply']}"},
-                {"type": "audio", "originalContentUrl": f"{base_url}{audio_rel}", "duration": duration_ms},
-            ])
-
-            if result["status"] == "SHORTAGE" and MANAGER_FILE.exists():
-                await line_push(MANAGER_FILE.read_text(encoding="utf-8").strip(), result["chinese_alert"])
-
-            save_log({
-                "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "photo": f"/static/uploads/{img_name}",
-                **result,
-            })
-
-    return {"status": "ok"}
-
-@app.post("/api/test")
-async def web_test_upload(file: UploadFile = File(...)):
-    try:
-        img_bytes = await file.read()
-        img_name = f"{uuid.uuid4().hex[:8]}.jpg"
-        Path(f"static/uploads/{img_name}").write_bytes(img_bytes)
-
-        result = await analyze_slip_with_gemini(img_bytes, file.content_type or "image/jpeg")
-        audio_url = ""
-        audio_error = ""
         try:
-            audio_url, _ = await make_indonesian_audio(result["indonesian_reply"])
-        except Exception as ae:
-            audio_error = str(ae)
+            # 1. RECEIPT PHOTO -> Indonesian Text + Indonesian Voice + Chinese Summary
+            if msg_type == "image":
+                img_bytes = await download_line_content(msg_id)
+                result = analyze_receipt_image(img_bytes)
+                id_text = result["indonesian_text"]
+                zh_summary = result["chinese_summary"]
+                audio_url, duration_ms = await generate_indonesian_audio(id_text)
 
-        save_log({
-            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "photo": f"/static/uploads/{img_name}",
-            **result,
-        })
-        return JSONResponse({**result, "audio_url": audio_url, "audio_error": audio_error})
-    except Exception as e:
-        traceback.print_exc()
-        return JSONResponse({"error": str(e)}, status_code=500)
+                DASHBOARD_LOGS.insert(0, {
+                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "type": "Receipt",
+                    "status": result.get("status", "OK"),
+                    "chinese": zh_summary,
+                    "indonesian": id_text,
+                })
 
+                await line_reply(reply_token, [
+                    {"type": "text", "text": f"🇮🇩 {id_text}"},
+                    {"type": "audio", "originalContentUrl": audio_url, "duration": duration_ms},
+                    {"type": "text", "text": f"🇹🇼 {zh_summary}"},
+                ])
+
+            # 2. VOICE MESSAGE -> Auto-convert m4a -> Two-Way Translation
+            elif msg_type == "audio":
+                m4a_bytes = await download_line_content(msg_id)
+                mp3_bytes = convert_m4a_to_mp3(m4a_bytes)
+                result = translate_voice_message(mp3_bytes)
+
+                if result.get("source_lang") == "id":
+                    # Driver spoke Indonesian -> Chinese text for Ms. Zhou
+                    zh_text = result["translated_text"]
+                    await line_reply(reply_token, [
+                        {"type": "text", "text": f"🇹🇼 司機語音翻譯：\n{zh_text}"}
+                    ])
+                else:
+                    # Ms. Zhou spoke Chinese -> Indonesian text + voice for driver
+                    id_text = result["translated_text"]
+                    audio_url, duration_ms = await generate_indonesian_audio(id_text)
+                    await line_reply(reply_token, [
+                        {"type": "text", "text": f"🇮🇩 {id_text}"},
+                        {"type": "audio", "originalContentUrl": audio_url, "duration": duration_ms},
+                    ])
+
+            # 3. TEXT MESSAGE -> Two-Way Translation
+            elif msg_type == "text":
+                user_text = msg.get("text", "").strip()
+                if not user_text:
+                    continue
+                result = translate_text_message(user_text)
+
+                if result.get("source_lang") == "id":
+                    # Driver typed Indonesian -> Chinese text for Ms. Zhou
+                    zh_text = result["translated_text"]
+                    await line_reply(reply_token, [
+                        {"type": "text", "text": f"🇹🇼 司機訊息翻譯：\n{zh_text}"}
+                    ])
+                else:
+                    # Ms. Zhou typed Chinese -> Indonesian text + voice for driver
+                    id_text = result["translated_text"]
+                    audio_url, duration_ms = await generate_indonesian_audio(id_text)
+                    await line_reply(reply_token, [
+                        {"type": "text", "text": f"🇮🇩 {id_text}"},
+                        {"type": "audio", "originalContentUrl": audio_url, "duration": duration_ms},
+                    ])
+
+        except Exception as e:
+            print(f"Error handling event: {e}")
+
+    return JSONResponse({"status": "ok"})
+
+
+# --- Web Test Page (/test) & Dashboard (/dashboard) ---
 @app.get("/test", response_class=HTMLResponse)
 async def test_page():
     return """
-    <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>AI 驗收副駕測試</title>
-    <style>body{font-family:sans-serif;max-width:480px;margin:20px auto;padding:15px;background:#f4f6f8}
-    .card{background:#fff;padding:18px;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
-    button{background:#06c755;color:#fff;border:none;padding:12px 20px;border-radius:8px;width:100%;font-size:16px;cursor:pointer;margin-top:10px}
-    .alert{background:#fee2e2;color:#b91c1c;padding:12px;border-radius:8px;margin-top:12px;font-weight:bold}
-    .ok{background:#dcfce7;color:#15803d;padding:12px;border-radius:8px;margin-top:12px;font-weight:bold}</style></head>
-    <body><div class="card">
-    <h2>📸 跨語系 AI 驗收副駕（實機測試）</h2>
-    <p>上傳中文簽單照片，立即測試 Gemini 讀單、印尼語語音與中文紅燈警報：</p>
-    <input type="file" id="slip" accept="image/*" capture="environment">
-    <button onclick="runTest()">送出驗收</button>
-    <div id="out"></div>
-    <p style="margin-top:16px"><a href="/dashboard">📊 查看多通路即時營運看板 →</a></p>
-    </div><script>
-    async function runTest(){
-      const f=document.getElementById('slip').files[0]; if(!f)return alert('請先選擇簽單照片');
-      document.getElementById('out').innerHTML='<p>⏳ AI 辨識與生成印尼語語音中...</p>';
-      const fd=new FormData(); fd.append('file',f);
-      try {
-        const r=await fetch('/api/test',{method:'POST',body:fd});
-        const d=await r.json();
-        if(!r.ok || d.error){
-          document.getElementById('out').innerHTML=`<div class="alert">❌ Error: ${d.error || r.statusText}</div>`;
-          return;
-        }
-        const cls=d.status==='SHORTAGE'?'alert':'ok';
-        const audioHtml=d.audio_url
-          ? `<audio controls autoplay src="${d.audio_url}" style="width:100%"></audio>`
-          : `<div class="alert">⚠️ 語音生成失敗：${d.audio_error}</div>`;
-        document.getElementById('out').innerHTML=`
-          <div class="${cls}">管理端通知：${d.chinese_alert}</div>
-          <p><b>🇮🇩 司機端印尼文：</b><br>${d.indonesian_reply}</p>
-          ${audioHtml}`;
-      } catch(err) {
-        document.getElementById('out').innerHTML=`<div class="alert">❌ Network/JS Error: ${err.message}</div>`;
-      }
-    }</script></body></html>
+    <html><head><meta charset="utf-8"><title>AI Receipt Test</title>
+    <style>body{font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;}
+    button{background:#06C755;color:#fff;border:none;padding:12px 24px;font-size:16px;border-radius:8px;cursor:pointer;}</style>
+    </head><body>
+    <h2>📸 AI 驗收測試頁 (Web Test)</h2>
+    <form action="/test" method="post" enctype="multipart/form-data">
+      <input type="file" name="file" accept="image/*" required><br><br>
+      <button type="submit">送出驗收</button>
+    </form>
+    </body></html>
     """
+
+
+@app.post("/test", response_class=HTMLResponse)
+async def test_upload(file: UploadFile = File(...)):
+    img_bytes = await file.read()
+    result = analyze_receipt_image(img_bytes, file.content_type or "image/jpeg")
+    audio_url, _ = await generate_indonesian_audio(result["indonesian_text"])
+    DASHBOARD_LOGS.insert(0, {
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "type": "WebTest",
+        "status": result.get("status", "OK"),
+        "chinese": result["chinese_summary"],
+        "indonesian": result["indonesian_text"],
+    })
+    return f"""
+    <html><head><meta charset="utf-8"><title>Result</title>
+    <style>body{{font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;}}</style>
+    </head><body>
+    <h3>🇹🇼 中文摘要</h3><p>{result['chinese_summary']}</p>
+    <h3>🇮🇩 印尼語指示</h3><p>{result['indonesian_text']}</p>
+    <audio controls autoplay src="{audio_url}"></audio><br><br>
+    <a href="/test">← 再測一張</a> | <a href="/dashboard">查看儀表板 →</a>
+    </body></html>
+    """
+
 
 @app.get("/dashboard", response_class=HTMLResponse)
 async def dashboard():
-    logs = load_logs()
-    total = len(logs)
-    shortages = sum(1 for x in logs if x["status"] == "SHORTAGE")
-    rows = "".join(f"""
-      <tr><td>{x['time']}</td><td>{x['store_name']}</td><td>{x['item_name']}</td>
-      <td>{x['expected_qty']}</td><td>{x['actual_qty']}</td>
-      <td style="color:{'#dc2626' if x['status']=='SHORTAGE' else '#16a34a'};font-weight:bold">{x['status']}</td>
-      <td><a href="{x['photo']}" target="_blank">查看簽單</a></td></tr>""" for x in logs)
+    rows = "".join(
+        f"<tr><td>{r['time']}</td><td>{r['status']}</td><td>{r['chinese']}</td><td>{r['indonesian']}</td></tr>"
+        for r in DASHBOARD_LOGS[:30]
+    )
     return f"""
-    <html><head><meta charset="utf-8"><title>多通路營運與異常損耗看板</title>
-    <style>body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:16px;background:#f8fafc}}
-    .kpis{{display:flex;gap:16px;margin-bottom:20px}}.kpi{{flex:1;background:#fff;padding:16px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.08)}}
-    table{{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden}}
-    th,td{{padding:10px;border-bottom:1px solid #e2e8f0;text-align:left}}th{{background:#1e293b;color:#fff}}</style></head>
-    <body><h2>📊 跨語系 AI 驗收 — 多通路營運與異常損耗看板</h2>
-    <p><small>構想與指導：張中明博士｜實作與產出：Manjeet Kaur</small></p>
-    <div class="kpis">
-      <div class="kpi"><div>累積驗收單數</div><h2>{total}</h2></div>
-      <div class="kpi"><div>異常短少紅燈</div><h2 style="color:#dc2626">{shortages}</h2></div>
-      <div class="kpi"><div>正常簽收率</div><h2>{round((total-shortages)/total*100,1) if total else 0}%</h2></div>
-    </div>
-    <table><tr><th>時間</th><th>通路門市</th><th>品項</th><th>派單數</th><th>實收數</th><th>狀態</th><th>單據</th></tr>{rows}</table>
-    <p style="margin-top:16px"><a href="/test">← 回到單據測試頁</a></p></body></html>
+    <html><head><meta charset="utf-8"><title>Live Dashboard</title>
+    <style>body{{font-family:sans-serif;margin:30px;}} table{{border-collapse:collapse;width:100%;}}
+    th,td{{border:1px solid #ddd;padding:10px;text-align:left;}} th{{background:#f4f4f4;}}</style>
+    </head><body>
+    <h2>📊 即時驗收儀表板 (Live Dashboard)</h2>
+    <p>Total Records: <b>{len(DASHBOARD_LOGS)}</b></p>
+    <table><tr><th>Time</th><th>Status</th><th>Chinese Summary</th><th>Indonesian Reply</th></tr>{rows}</table>
+    </body></html>
     """
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
